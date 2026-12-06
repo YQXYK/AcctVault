@@ -1,0 +1,23 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Toolchain (portable)
+.toolchain/
+.cargo-home/
+
+# Binary
+dist/AcctVault.exe
+
+# Logs
+*.log
