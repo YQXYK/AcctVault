@@ -56,6 +56,8 @@ pub struct Entry {
     pub note: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub custom_fields: Vec<(String, String)>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -71,6 +73,7 @@ impl Entry {
             password,
             note: String::new(),
             tags: Vec::new(),
+            custom_fields: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
         }

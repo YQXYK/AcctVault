@@ -56,6 +56,7 @@ struct EditForm {
     password: String,
     note: String,
     tags: String,
+    custom_fields: Vec<(String, String)>,
 }
 
 impl EditForm {
@@ -68,6 +69,7 @@ impl EditForm {
             password: entry.password.clone(),
             note: entry.note.clone(),
             tags: entry.tags.join(", "),
+            custom_fields: entry.custom_fields.clone(),
             ..Default::default()
         }
     }
@@ -79,6 +81,7 @@ impl EditForm {
             username: draft.username.clone(),
             password: draft.password.clone(),
             note: draft.note.clone(),
+            custom_fields: Vec::new(),
             ..Default::default()
         }
     }
@@ -538,6 +541,7 @@ impl App {
         );
         entry.note = form.note.trim().to_string();
         entry.tags = form.tags();
+        entry.custom_fields = form.custom_fields.clone();
         let id = entry.id.clone();
         match vault.add_entry(entry) {
             Ok(()) => {
@@ -572,6 +576,7 @@ impl App {
         entry.password = form.password.clone();
         entry.note = form.note.trim().to_string();
         entry.tags = form.tags();
+        entry.custom_fields = form.custom_fields.clone();
         match vault.update_entry(entry) {
             Ok(()) => {
                 log::info!("entry updated: {id}");
@@ -2758,6 +2763,24 @@ impl App {
             });
         }
 
+       if !entry.custom_fields.is_empty() {
+           ui.add_space(14.0);
+           field_label(ui, "自定义词条", p);
+           ui.add_space(4.0);
+           for (key, val) in &entry.custom_fields {
+               ui.horizontal(|ui| {
+                   ui.label(
+                       RichText::new(key)
+                           .size(12.0)
+                           .family(FontFamily::Name("semibold".into()))
+                           .color(p.text_muted),
+                   );
+                   ui.label(RichText::new(val).size(13.0).color(p.text));
+               });
+               ui.add_space(2.0);
+           }
+       }
+
         if !entry.note.is_empty() {
             ui.add_space(14.0);
             field_label(ui, "备注", p);
@@ -3614,4 +3637,29 @@ fn edit_form(ui: &mut egui::Ui, form: &mut EditForm, p: &Palette) {
             multiline_field(ui, &mut form.note, "可选备注", p, 360.0);
             ui.end_row();
         });
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        field_label(ui, "自定义词条", p);
+        ui.add_space(8.0);
+        if icon_button(ui, Icon::Plus, p, 28.0, false).clicked() {
+            form.custom_fields.push((String::new(), String::new()));
+        }
+    });
+    ui.add_space(6.0);
+    let mut remove_idx: Option<usize> = None;
+    for (i, (key, val)) in form.custom_fields.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            text_field(ui, key, "字段名", false, p, 120.0);
+            ui.add_space(6.0);
+            text_field(ui, val, "内容", false, p, 222.0);
+            ui.add_space(4.0);
+            if icon_button(ui, Icon::Trash, p, 26.0, false).clicked() {
+                remove_idx = Some(i);
+            }
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(i) = remove_idx {
+        form.custom_fields.remove(i);
+    }
 }
