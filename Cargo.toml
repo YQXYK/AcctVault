@@ -42,6 +42,7 @@ windows = { version = "0.58", features = [
     "Graphics_Imaging",
     "Storage_Streams",
     "Foundation",
+    "Foundation_Collections",
     "Globalization",
     "Security_Cryptography",
 ] }

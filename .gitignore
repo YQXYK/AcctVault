@@ -1,6 +1,7 @@
 # Rust build output
 /target/
 **/*.rs.bk
+/release-staging/
 
 # IDE
 .vscode/
@@ -16,8 +17,7 @@ Thumbs.db
 .toolchain/
 .cargo-home/
 
-# Binary
-dist/AcctVault.exe
-
-# Logs
+# Logs and local scratch
 *.log
+.test-tmp/
+*.tmp

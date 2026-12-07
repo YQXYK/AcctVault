@@ -71,9 +71,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([820.0, 540.0])
             .with_position([80.0, 80.0])
             .with_icon(egui::IconData {
-                rgba: acctvault::app::icon_rgba(),
-                width: 32,
-                height: 32,
+                rgba: acctvault::app::icon_rgba_size(64),
+                width: 64,
+                height: 64,
             })
             .with_title("账户密匣")
             .with_visible(!autostart),

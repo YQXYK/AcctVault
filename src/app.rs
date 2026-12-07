@@ -106,7 +106,7 @@ enum Overlay {
 }
 
 enum Task {
-    Ocr(Result<String, String>),
+   Ocr(Result<(String, Vec<ocr::Line>), String>),
     Synced(Result<(), String>),
     Whoami(Result<String, String>),
     Bind(Result<github::BindResult, String>),
@@ -308,14 +308,31 @@ impl App {
     fn poll_tasks(&mut self, _ctx: &egui::Context) {
         while let Ok(task) = self.rx.try_recv() {
             match task {
-                Task::Ocr(Ok(text)) => {
-                    log::info!("ocr completed: {} chars", text.chars().count());
-                    let draft = Draft::from_ocr(&text);
-                    self.overlay = Overlay::Confirm {
-                        form: EditForm::from_draft(&draft),
-                        raw: text,
-                    };
-                }
+               Task::Ocr(Ok((text, lines))) => {
+                   log::info!(
+                       "ocr completed: {} chars, {} lines",
+                       text.chars().count(),
+                       lines.len()
+                   );
+                   let draft = Draft::from_lines(&lines);
+                   let empty = draft.platform.is_empty()
+                       && draft.url.is_empty()
+                       && draft.username.is_empty()
+                       && draft.password.is_empty();
+                   if empty && text.trim().is_empty() {
+                       log::warn!("ocr produced no text");
+                       self.overlay = Overlay::None;
+                       self.set_status("没有从图片中识别到文字，换一张更清晰的截图试试", false);
+                       return;
+                   }
+                   if empty {
+                       log::warn!("ocr text found but no account fields matched");
+                   }
+                   self.overlay = Overlay::Confirm {
+                       form: EditForm::from_draft(&draft),
+                       raw: text,
+                   };
+               }
                 Task::Ocr(Err(error)) => {
                     log::warn!("ocr failed: {error}");
                     self.overlay = Overlay::None;
@@ -453,7 +470,16 @@ impl App {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = ocr::recognize(&image).map_err(|e| e.to_string());
+           let result = ocr::recognize_lines(&image)
+               .map(|lines| {
+                   let text = lines
+                       .iter()
+                       .map(|line| line.text.as_str())
+                       .collect::<Vec<_>>()
+                       .join("\n");
+                   (text, lines)
+               })
+               .map_err(|e| e.to_string());
             let _ = tx.send(Task::Ocr(result));
             ctx.request_repaint();
         });
@@ -1028,33 +1054,48 @@ fn setup_tray() -> (Option<tray_icon::TrayIcon>, Option<TrayIds>) {
     }
 }
 
-pub fn icon_rgba() -> Vec<u8> {
-    let size = 32u32;
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - 15.5;
-            let dy = y as f32 - 15.5;
-            let inside = dx * dx + dy * dy <= 15.0 * 15.0;
-            let index = ((y * size + x) * 4) as usize;
-            if inside {
-                rgba[index] = 47;
-                rgba[index + 1] = 111;
-                rgba[index + 2] = 235;
-                rgba[index + 3] = 255;
-            }
-        }
+static LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
+
+pub fn icon_rgba_size(size: u32) -> Vec<u8> {
+    if let Ok(img) = image::load_from_memory(LOGO_PNG) {
+        let resized = img.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+        return resized.to_rgba8().into_raw();
     }
-    for y in 10..22 {
-        for x in 13..19 {
-            let index = ((y * size + x) * 4) as usize;
-            rgba[index] = 255;
-            rgba[index + 1] = 255;
-            rgba[index + 2] = 255;
-            rgba[index + 3] = 255;
-        }
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = 47;
+        px[1] = 111;
+        px[2] = 235;
+        px[3] = 255;
     }
     rgba
+}
+
+pub fn icon_rgba() -> Vec<u8> {
+    icon_rgba_size(32)
+}
+
+fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new("acctvault_logo_texture");
+    if let Some(tex) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let img = image::load_from_memory(LOGO_PNG).ok()?.to_rgba8();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    let tex = ctx.load_texture("acctvault_logo", color, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+fn logo_widget(ui: &mut egui::Ui, size: f32) {
+    if let Some(tex) = logo_texture(ui.ctx()) {
+        ui.image((tex.id(), Vec2::splat(size)));
+    } else {
+        icons::widget(ui, Icon::Shield, size, Color32::from_rgb(47, 111, 235));
+    }
 }
 
 fn setup_hotkey() -> (
@@ -1155,6 +1196,50 @@ fn text_field(
         );
     }
     inner.inner
+}
+
+fn password_field(ui: &mut egui::Ui, value: &mut String, p: &Palette, width: f32) {
+    let id = egui::Id::new("entry_password_visible");
+    let mut visible = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(id))
+        .unwrap_or(false);
+    let frame = egui::Frame::default()
+        .fill(p.input_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 9));
+    let inner = frame.show(ui, |ui| {
+        ui.set_width((width - 24.0).max(80.0));
+        ui.horizontal(|ui| {
+            let toggle = 26.0;
+            let text_width = (ui.available_width() - toggle - 6.0).max(40.0);
+            ui.add_sized(
+                [text_width, ui.spacing().interact_size.y],
+                egui::TextEdit::singleline(value)
+                    .frame(false)
+                    .password(!visible)
+                    .hint_text("密码")
+                    .text_color(p.text)
+                    .desired_width(text_width),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let icon = if visible { Icon::EyeOff } else { Icon::Eye };
+                if icon_button(ui, icon, p, toggle, false).clicked() {
+                    visible = !visible;
+                }
+            });
+        });
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(id, visible));
+   if inner.response.hovered() {
+        ui.painter().rect_stroke(
+            inner.response.rect.expand(1.0),
+            egui::CornerRadius::same(11),
+            Stroke::new(1.0_f32, p.border_strong),
+            egui::StrokeKind::Outside,
+        );
+    }
 }
 
 fn multiline_field(
@@ -1717,6 +1802,125 @@ fn entry_row(ui: &mut egui::Ui, entry: &Entry, selected: bool, p: &Palette) -> e
         FontId::new(12.0, FontFamily::Proportional),
         p.text_muted,
     );
+   if !entry.note.trim().is_empty() {
+       let font = FontId::new(11.5, FontFamily::Proportional);
+       let note_right = rect.right() - 110.0;
+       let note_left = rect.left() + rect.width() * 0.60;
+       let avail = note_right - note_left;
+       if avail > 60.0 {
+           let first_line = entry
+               .note
+               .lines()
+               .map(str::trim)
+               .find(|line| !line.is_empty())
+               .unwrap_or("");
+           let full = format!("备注：{first_line}");
+           let mut shown = String::new();
+           for ch in full.chars() {
+               let mut candidate = shown.clone();
+               candidate.push(ch);
+               candidate.push('…');
+               if ui
+                   .painter()
+                   .layout_no_wrap(candidate, font.clone(), p.text_faint)
+                   .size()
+                   .x
+                   > avail
+               {
+                   break;
+               }
+               shown.push(ch);
+           }
+           let text = if shown.chars().count() < full.chars().count() {
+               format!("{shown}…")
+           } else {
+               full
+           };
+           ui.painter().text(
+               egui::pos2(note_right, rect.center().y),
+               Align2::RIGHT_CENTER,
+               text,
+               font,
+               p.text_faint,
+           );
+       }
+   }
+   if !entry.tags.is_empty() {
+       let chip_font = FontId::new(11.0, FontFamily::Proportional);
+       let row_end = rect.left() + rect.width() * 0.58;
+       let mut x = rect.left() + 450.0;
+       let y = rect.center().y;
+       let mut drawn = 0usize;
+       for tag in &entry.tags {
+           let label = format!("#{tag}");
+           let text_w = ui
+               .painter()
+               .layout_no_wrap(label.clone(), chip_font.clone(), p.text_muted)
+               .size()
+               .x;
+           let chip_w = text_w + 14.0;
+           let reserve = if drawn + 1 < entry.tags.len() { 36.0 } else { 0.0 };
+           if x + chip_w + reserve > row_end {
+               break;
+           }
+           let chip_rect =
+               Rect::from_center_size(egui::pos2(x + chip_w * 0.5, y), Vec2::new(chip_w, 20.0));
+           ui.painter().rect_filled(
+               chip_rect,
+               egui::CornerRadius::same(10),
+               p.surface_alt,
+           );
+           ui.painter().rect_stroke(
+               chip_rect,
+               egui::CornerRadius::same(10),
+               Stroke::new(1.0_f32, p.border),
+               egui::StrokeKind::Inside,
+           );
+           ui.painter().text(
+               chip_rect.center(),
+               Align2::CENTER_CENTER,
+               label,
+               chip_font.clone(),
+               p.text_muted,
+           );
+           x += chip_w + 6.0;
+           drawn += 1;
+       }
+       let hidden = entry.tags.len().saturating_sub(drawn);
+       if hidden > 0 {
+           let label = format!("+{hidden}");
+           let text_w = ui
+               .painter()
+               .layout_no_wrap(label.clone(), chip_font.clone(), p.text_muted)
+               .size()
+               .x;
+           let chip_w = text_w + 14.0;
+           if x + chip_w <= row_end {
+               let chip_rect = Rect::from_center_size(
+                   egui::pos2(x + chip_w * 0.5, y),
+                   Vec2::new(chip_w, 20.0),
+               );
+               ui.painter().rect_filled(
+                   chip_rect,
+                   egui::CornerRadius::same(10),
+                   p.surface,
+               );
+               ui.painter().rect_stroke(
+                   chip_rect,
+                   egui::CornerRadius::same(10),
+                   Stroke::new(1.0_f32, p.border),
+                   egui::StrokeKind::Inside,
+               );
+               ui.painter().text(
+                   chip_rect.center(),
+                   Align2::CENTER_CENTER,
+                   label,
+                   chip_font.clone(),
+                   p.text_muted,
+               );
+           }
+       }
+   }
     let date = entry.updated_at.get(0..10).unwrap_or("");
     ui.painter().text(
         egui::pos2(rect.right() - 34.0, rect.center().y),
@@ -1760,6 +1964,8 @@ fn auth_brand(ui: &mut egui::Ui, p: &Palette, mode: ThemeMode) {
     painter.rect_filled(rect, 0.0, panel_bg);
     ui.add_space(30.0);
     ui.vertical(|ui| {
+        logo_widget(ui, 44.0);
+        ui.add_space(12.0);
         ui.label(
             RichText::new("账户密匣")
                 .size(21.0)
@@ -2160,8 +2366,8 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         ui.horizontal(|ui| {
-            icons::widget(ui, Icon::Shield, 30.0, p.accent);
-            ui.add_space(2.0);
+            logo_widget(ui, 30.0);
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.label(
                     RichText::new("账户密匣")
@@ -3628,7 +3834,7 @@ fn edit_form(ui: &mut egui::Ui, form: &mut EditForm, p: &Palette) {
             text_field(ui, &mut form.username, "邮箱或用户名", false, p, 360.0);
             ui.end_row();
             field_label(ui, "密码", p);
-            text_field(ui, &mut form.password, "密码", true, p, 360.0);
+            password_field(ui, &mut form.password, p, 360.0);
             ui.end_row();
             field_label(ui, "标签", p);
             text_field(ui, &mut form.tags, "逗号分隔", false, p, 360.0);
