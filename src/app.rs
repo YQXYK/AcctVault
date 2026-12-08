@@ -43,6 +43,7 @@ enum UnlockTab {
 enum SettingsTab {
     Github,
     Security,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1994,6 +1995,142 @@ fn callout(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32, p: &Palett
         });
 }
 
+fn about_page(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    settings: &Settings,
+    latest: Option<&update::Release>,
+    p: &Palette,
+) {
+    ui.label(
+        RichText::new("关于账户密匣")
+            .size(17.0)
+            .family(FontFamily::Name("semibold".into()))
+            .color(p.text),
+    );
+    ui.add_space(12.0);
+
+    egui::Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(620.0));
+            ui.horizontal(|ui| {
+                logo_widget(ui, 40.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("账户密匣 AcctVault")
+                            .size(17.0)
+                            .family(FontFamily::Name("semibold".into()))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("版本 {}", update::current_version()))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("Windows 桌面账号保险库。截图识别、人工确认，密文只保存在本机并同步到自己的 GitHub 私有仓库。")
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+        });
+
+    ui.add_space(12.0);
+    egui::Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(620.0));
+            ui.label(
+                RichText::new("链接与反馈")
+                    .size(13.5)
+                    .family(FontFamily::Name("semibold".into()))
+                    .color(p.text),
+            );
+            ui.add_space(8.0);
+            ui.hyperlink_to(
+                RichText::new("GitHub 仓库").size(11.5).color(p.link),
+                "https://github.com/YQXYK/AcctVault",
+            );
+            ui.hyperlink_to(
+                RichText::new("发行版与更新").size(11.5).color(p.link),
+                "https://github.com/YQXYK/AcctVault/releases",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if icon_button(ui, Icon::Copy, p, 26.0, false).clicked() {
+                    ctx.copy_text("1038624531".to_string());
+                }
+                ui.label(
+                    RichText::new("反馈 QQ 群：1038624531")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "运行日志：{}",
+                    crate::logging::log_path().display()
+                ))
+                .size(10.5)
+                .color(p.text_faint),
+            );
+        });
+
+    ui.add_space(12.0);
+    egui::Frame::default()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius::same(14))
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width().min(620.0));
+            ui.label(
+                RichText::new("更新")
+                    .size(13.5)
+                    .family(FontFamily::Name("semibold".into()))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(match latest {
+                    Some(release) => format!("发现新版本 {}", release.tag),
+                    None => "当前已是最新版本".to_string(),
+                })
+                .size(11.5)
+                .color(if latest.is_some() { p.accent } else { p.text_muted }),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "自动检查：{}（每天最多一次）",
+                    if settings.update_check { "开启" } else { "关闭" }
+                ))
+                .size(10.5)
+                .color(p.text_faint),
+            );
+        });
+
+    ui.add_space(12.0);
+    callout(
+        ui,
+        Icon::Alert,
+        "本项目未经第三方安全审计。请自行评估风险，并始终保留恢复码与独立备份。",
+        p.warning,
+        p,
+    );
+}
+
 fn password_strength(password: &str) -> (u8, &'static str) {
     let mut score = 0u8;
     let len = password.chars().count();
@@ -2924,6 +3061,17 @@ impl App {
                     .clicked()
                     {
                         self.settings_tab = SettingsTab::Security;
+                    }
+                    if nav_item(
+                        ui,
+                        Icon::Info,
+                        "关于",
+                        self.settings_tab == SettingsTab::About,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.settings_tab = SettingsTab::About;
                     }
                 },
             );
@@ -4398,6 +4546,10 @@ impl App {
                     self.revoke_code.clear();
                     self.overlay = Overlay::Revoke;
                 }
+            }
+            SettingsTab::About => {
+                let p = *p;
+                about_page(ui, ctx, &self.settings, self.latest_release.as_ref(), &p);
             }
         }
         ui.add_space(24.0);

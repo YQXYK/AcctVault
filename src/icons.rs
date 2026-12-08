@@ -27,6 +27,7 @@ pub enum Icon {
     External,
     Image,
     Clipboard,
+    Info,
 }
 
 /// Map each icon to a Segoe MDL2 Assets codepoint.
@@ -57,6 +58,7 @@ fn glyph(icon: Icon) -> &'static str {
         Icon::External => "\u{E8A6}",
         Icon::Image => "\u{E8B9}",
         Icon::Clipboard => "\u{E7C3}",
+        Icon::Info => "\u{E946}",
     }
 }
 
