@@ -2103,42 +2103,47 @@ fn kpi_card(
     width: f32,
 ) {
     ui.allocate_ui_with_layout(
-        Vec2::new(width, 104.0),
-        egui::Layout::top_down(Align::Min),
+        Vec2::new(width, 52.0),
+        egui::Layout::left_to_right(Align::Center),
         |ui| {
             egui::Frame::default()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0_f32, p.border))
-                .corner_radius(egui::CornerRadius::same(14))
-                .inner_margin(Margin::same(14))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(12, 9))
                 .show(ui, |ui| {
-                    ui.set_width((width - 28.0).max(80.0));
-                    ui.set_min_height(76.0);
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, egui::CornerRadius::same(8), p.selected);
-                        icons::paint(ui.painter(), rect.shrink(7.0), icon, p.accent, 1.6);
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(label)
-                                .size(11.0)
-                                .family(FontFamily::Name("semibold".into()))
-                                .color(p.text_muted),
+                    ui.set_width((width - 24.0).max(80.0));
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(7), p.selected);
+                    icons::paint(ui.painter(), rect.shrink(6.0), icon, p.accent, 1.6);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(label)
+                                    .size(10.5)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(value)
+                                    .size(15.0)
+                                    .family(FontFamily::Name("semibold".into()))
+                                    .color(p.text),
+                            )
+                            .truncate(),
                         );
                     });
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(value)
-                            .size(20.0)
-                            .family(FontFamily::Name("semibold".into()))
-                            .color(p.text),
-                    );
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(RichText::new(hint).size(11.0).color(p.text_muted))
-                            .truncate(),
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(hint).size(10.0).color(p.text_faint))
+                                .truncate(),
+                        );
+                    });
                 });
         },
     );
@@ -3103,7 +3108,7 @@ impl App {
             search_field(ui, &mut self.search, p, ui.available_width());
         }
 
-        ui.add_space(18.0);
+        ui.add_space(14.0);
         let gap = 12.0;
         let width = (ui.available_width() - gap * 2.0) / 3.0;
         ui.horizontal_top(|ui| {
@@ -3126,7 +3131,7 @@ impl App {
                 } else {
                     "未登记"
                 },
-                "DPAPI 设备绑定",
+                "DPAPI / TPM",
                 p,
                 width,
             );
@@ -3152,7 +3157,7 @@ impl App {
             );
         });
 
-        ui.add_space(20.0);
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("全部账户")
