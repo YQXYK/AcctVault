@@ -61,9 +61,40 @@ Remove-Item $stage -Recurse -Force
 $exe = Get-Item (Join-Path $dist "AcctVault.exe")
 $zip = Get-Item $zipPath
 $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
+
+$iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue |
+    Select-Object -First 1 -ExpandProperty Source
+if (-not $iscc) {
+    $candidates = @(
+        (Join-Path $workspace ".local-tools\InnoSetup6\ISCC.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe"
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) { $iscc = $candidate; break }
+    }
+}
+$setupPath = $null
+if ($iscc) {
+    Write-Host "building installer..."
+    & $iscc "/DMyAppVersion=$version" (Join-Path $root "installer\AcctVault.iss")
+    if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+    $setupPath = Join-Path $dist "AcctVault-$version-setup.exe"
+    if (-not (Test-Path $setupPath)) { throw "missing installer output: $setupPath" }
+} else {
+    Write-Host "Inno Setup (ISCC.exe) not found; skipping installer"
+}
+
 Write-Host ""
 Write-Host "release ready:"
 Write-Host ("  version : {0}" -f $version)
 Write-Host ("  exe     : {0} ({1:N0} bytes)" -f $exe.FullName, $exe.Length)
 Write-Host ("  package : {0} ({1:N0} bytes)" -f $zip.FullName, $zip.Length)
 Write-Host ("  sha256  : {0}" -f $hash)
+if ($setupPath) {
+    $setup = Get-Item $setupPath
+    $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash
+    Write-Host ("  setup   : {0} ({1:N0} bytes)" -f $setup.FullName, $setup.Length)
+    Write-Host ("  setup sha256 : {0}" -f $setupHash)
+}

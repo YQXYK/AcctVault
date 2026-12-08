@@ -6,7 +6,12 @@
 
 最新版本发布在 GitHub Releases：<https://github.com/YQXYK/AcctVault/releases>
 
-发布包命名规则：`AcctVault-<版本号>-win64.zip`，解压后直接运行 `AcctVault.exe`，无需安装。
+提供两种形式：
+
+- `AcctVault-<版本号>-setup.exe`：安装版，按当前用户安装到 `%LOCALAPPDATA%\Programs\AcctVault`，创建开始菜单快捷方式，可在“应用和功能”里卸载。
+- `AcctVault-<版本号>-win64.zip`：便携版，解压后直接运行 `AcctVault.exe`。
+
+两种形式共用同一份本地数据（`%LOCALAPPDATA%\AcctVault`、`%APPDATA%\AcctVault`），可以互相替换。
 
 ## 系统要求
 

@@ -5,7 +5,7 @@ Windows 桌面账号保险库。导入或粘贴图片，识别账户信息，人
 - 反馈问题可以进这个 QQ 群：**1038624531**
 
 下载：最新发行版见 <https://github.com/YQXYK/AcctVault/releases>，
-Windows 安装包为 `AcctVault-<版本号>-win64.zip`，解压即用，详见 `RELEASE.md`。
+推荐使用 `AcctVault-<版本号>-setup.exe` 安装；也可以下载 `AcctVault-<版本号>-win64.zip` 解压即用。详见 `RELEASE.md`。
 
 ## 功能
 
@@ -96,13 +96,15 @@ GitHub 令牌用 DPAPI 加密后写入设置文件，不进入仓库。
 产物位于 `..\target\x86_64-pc-windows-gnu\release\acctvault.exe`。
 已生成的发行版位于 `dist\AcctVault.exe`。
 
-一键出包（编译 + 拷贝 + 打 zip + 计算 SHA-256）：
+一键出包（编译 + 拷贝 + 打 zip + 生成安装包 + 计算 SHA-256）：
 
 ```powershell
 .\release.ps1
 ```
 
-产物为 `dist\AcctVault.exe` 与 `dist\AcctVault-<版本号>-win64.zip`。
+产物为 `dist\AcctVault.exe`、`dist\AcctVault-<版本号>-win64.zip` 与 `dist\AcctVault-<版本号>-setup.exe`。
+
+安装包由 Inno Setup 编译。脚本会依次查找 `ISCC.exe`：PATH、`..\.local-tools\InnoSetup6`、`%LOCALAPPDATA%\Programs\Inno Setup 6`、`Program Files`。找不到时只产出便携 zip，不报错。安装包按用户安装到 `%LOCALAPPDATA%\Programs\AcctVault`，不需要管理员权限。
 
 手动构建：
 
