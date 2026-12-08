@@ -100,7 +100,12 @@ fn build_agent(proxy: &str) -> ureq::Agent {
 /// Queries the GitHub API first; on rate limiting or other failures it falls
 /// back to the public releases feed, which is not subject to the same quota.
 pub fn check(proxy: &str) -> Result<Option<Release>, UpdateError> {
-    match check_api(proxy, DEFAULT_URL) {
+    log::info!(
+        "update check: current {}, proxy {}",
+        current_version(),
+        if proxy.trim().is_empty() { "off" } else { "on" }
+    );
+    let result = match check_api(proxy, DEFAULT_URL) {
         Ok(release) => Ok(release),
         Err(error) => {
             log::warn!("release API unavailable ({error}), trying releases feed");
@@ -113,7 +118,13 @@ pub fn check(proxy: &str) -> Result<Option<Release>, UpdateError> {
                 Err(feed_error) => Err(feed_error),
             }
         }
+    };
+    match &result {
+        Ok(Some(release)) => log::info!("update check: newest release is {}", release.tag),
+        Ok(None) => log::info!("update check: already on the newest release"),
+        Err(error) => log::warn!("update check failed: {error}"),
     }
+    result
 }
 
 /// Each feed entry holds a tag and its release page; assets are not included,
@@ -144,30 +155,42 @@ fn check_api(proxy: &str, url: &str) -> Result<Option<Release>, UpdateError> {
 }
 
 fn check_atom(proxy: &str, url: &str) -> Result<Option<Release>, UpdateError> {
-    let response = build_agent(proxy)
+    match fetch_atom(&build_agent(proxy), url) {
+        // Local proxies can fail on github.com's TLS; a direct request often
+        // still works because only the API host is rate limited.
+        Err(_) if !proxy.trim().is_empty() => fetch_atom(&build_agent(""), url),
+        other => other,
+    }
+}
+
+fn fetch_atom(agent: &ureq::Agent, url: &str) -> Result<Option<Release>, UpdateError> {
+    match agent
         .request("GET", url)
         .set("User-Agent", USER_AGENT)
-        .call();
-    match response {
+        .call()
+    {
         Ok(response) => {
             let body = response.into_string().map_err(|_| UpdateError::Parse)?;
-            let entries = parse_atom(&body);
-            Ok(entries
-                .into_iter()
-                .filter(|entry| entry.version > current_version())
-                .max_by_key(|entry| entry.version)
-                .map(|entry| Release {
-                    version: entry.version,
-                    tag: entry.tag,
-                    html_url: entry.html_url,
-                    published_at: String::new(),
-                    zip_name: None,
-                }))
+            Ok(select_newer(parse_atom(&body), current_version()))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(ureq::Error::Status(code, _)) => Err(UpdateError::Http(code)),
         Err(ureq::Error::Transport(error)) => Err(UpdateError::Network(error.to_string())),
     }
+}
+
+fn select_newer(entries: Vec<FeedRelease>, current: Version) -> Option<Release> {
+    entries
+        .into_iter()
+        .filter(|entry| entry.version > current)
+        .max_by_key(|entry| entry.version)
+        .map(|entry| Release {
+            version: entry.version,
+            tag: entry.tag,
+            html_url: entry.html_url,
+            published_at: String::new(),
+            zip_name: None,
+        })
 }
 
 fn parse_atom(xml: &str) -> Vec<FeedRelease> {
@@ -391,6 +414,23 @@ mod tests {
             r#"<feed><entry><link rel="alternate" href="{url}"/></entry></feed>"#
         );
         assert!(parse_atom(&xml).iter().all(|e| e.version <= current_version()));
+    }
+
+    const LIVE_FEED: &str = r#"<feed>
+  <entry><link rel="alternate" href="https://github.com/YQXYK/AcctVault/releases/tag/v0.1.0"/></entry>
+  <entry><link rel="alternate" href="https://github.com/YQXYK/AcctVault/releases/tag/v0.3.0"/></entry>
+  <entry><link rel="alternate" href="https://github.com/YQXYK/AcctVault/releases/tag/v0.3.1"/></entry>
+</feed>"#;
+
+    #[test]
+    fn older_build_sees_newer_release() {
+        let current = Version { major: 0, minor: 3, patch: 0 };
+        let found = select_newer(parse_atom(LIVE_FEED), current).unwrap();
+        assert_eq!(found.tag, "v0.3.1");
+        assert_eq!(found.html_url, "https://github.com/YQXYK/AcctVault/releases/tag/v0.3.1");
+
+        let current = Version { major: 0, minor: 3, patch: 1 };
+        assert!(select_newer(parse_atom(LIVE_FEED), current).is_none());
     }
 
     /// Hits the real GitHub endpoints. Ignored by default; run with
