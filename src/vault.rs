@@ -91,6 +91,11 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         self.password.zeroize();
+        self.note.zeroize();
+        for (key, value) in &mut self.custom_fields {
+            key.zeroize();
+            value.zeroize();
+        }
     }
 }
 
@@ -487,6 +492,52 @@ impl Vault {
         self.header.wrapped_p = B64.encode(new_wrapped);
         self.header.epoch = self.header.epoch.saturating_add(1);
         self.persist()
+    }
+
+    /// Rotates the recovery code without changing the data key or the Shamir
+    /// shares, so other enrolled machines keep working.
+    pub fn regenerate_recovery(&mut self, password: &str) -> Result<String, VaultError> {
+        let cost = self.header.kdf.cost();
+        let salt_p = B64
+            .decode(&self.header.kdf.salt_p)
+            .map_err(|_| VaultError::Corrupt)?;
+        let kek_p =
+            kdf::derive(password, &salt_p, cost).map_err(|e| VaultError::Other(e.to_string()))?;
+        let wrapped_p = B64
+            .decode(&self.header.wrapped_p)
+            .map_err(|_| VaultError::Corrupt)?;
+        let opened_p = Zeroizing::new(
+            aead::open(&kek_p, b"share-p", &wrapped_p).map_err(|_| VaultError::WrongFactor)?,
+        );
+        let share_p = Share {
+            index: 2,
+            bytes: (*opened_p).clone(),
+        };
+
+        let machine_share = current_machine_share(&self.header).ok_or_else(|| {
+            VaultError::Other("需要在本机已登记的机器份额上重新生成恢复码".into())
+        })?;
+        let check = Zeroizing::new(
+            shamir::combine(&machine_share, &share_p).ok_or(VaultError::Corrupt)?,
+        );
+        if check.as_slice() != self.key.as_slice() {
+            return Err(VaultError::WrongFactor);
+        }
+        let share_r =
+            shamir::third_share(&machine_share, &share_p, 3).ok_or(VaultError::Corrupt)?;
+
+        let recovery = generate_recovery_code();
+        let new_salt = crate::crypto::random_bytes::<16>();
+        let kek_r = kdf::derive(&normalize_recovery(&recovery), &new_salt, cost)
+            .map_err(|e| VaultError::Other(e.to_string()))?;
+        let wrapped_r = aead::seal(&kek_r, b"share-r", &share_r.bytes)
+            .map_err(|e| VaultError::Other(e.to_string()))?;
+
+        self.header.kdf.salt_r = B64.encode(new_salt);
+        self.header.wrapped_r = B64.encode(wrapped_r);
+        self.header.epoch = self.header.epoch.saturating_add(1);
+        self.persist()?;
+        Ok(recovery)
     }
 
     /// Merges a remote vault file into this one. The remote file must be
@@ -1107,6 +1158,43 @@ mod tests {
             .unwrap();
         assert!(with_suffix(&path, ".bak").is_file());
         drop(vault);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn regenerate_recovery_rotates_code() {
+        let path = temp_path("regenerate");
+        let pw = "pw regenerate";
+        let (mut vault, old_recovery) = Vault::create(&path, pw).unwrap();
+        let new_recovery = vault.regenerate_recovery(pw).unwrap();
+        assert_ne!(old_recovery, new_recovery);
+        assert_eq!(normalize_recovery(&new_recovery).len(), 64);
+        drop(vault);
+
+        assert!(matches!(
+            Vault::open(&path, UnlockFactor::Recovery(&old_recovery)),
+            Err(VaultError::WrongFactor)
+        ));
+        let reopened = Vault::open(&path, UnlockFactor::Recovery(&new_recovery)).unwrap();
+        assert_eq!(reopened.entries().len(), 0);
+        drop(reopened);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn regenerate_recovery_requires_current_password() {
+        let path = temp_path("regenerate-wrong");
+        let pw = "pw regenerate two";
+        let (mut vault, old_recovery) = Vault::create(&path, pw).unwrap();
+        assert!(matches!(
+            vault.regenerate_recovery("wrong pw"),
+            Err(VaultError::WrongFactor)
+        ));
+        drop(vault);
+
+        let reopened = Vault::open(&path, UnlockFactor::Recovery(&old_recovery)).unwrap();
+        assert_eq!(reopened.entries().len(), 0);
+        drop(reopened);
         cleanup(&path);
     }
 

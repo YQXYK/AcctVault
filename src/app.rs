@@ -162,6 +162,8 @@ pub struct App {
     change_old: String,
     change_new: String,
     change_confirm: String,
+    recovery_password: String,
+    new_recovery: Option<String>,
     export_confirm: String,
 
     status: Option<(String, Instant, bool)>,
@@ -281,6 +283,8 @@ impl App {
             change_old: String::new(),
             change_new: String::new(),
             change_confirm: String::new(),
+            recovery_password: String::new(),
+            new_recovery: None,
             export_confirm: String::new(),
             status: None,
             syncing: false,
@@ -378,6 +382,10 @@ impl App {
         self.change_old.zeroize();
         self.change_new.zeroize();
         self.change_confirm.zeroize();
+        self.recovery_password.zeroize();
+        if let Some(mut code) = self.new_recovery.take() {
+            code.zeroize();
+        }
         self.revoke_password.zeroize();
         self.revoke_code.zeroize();
         self.token_input.zeroize();
@@ -1019,6 +1027,23 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.clear_own_clipboard();
+        self.setup_password.zeroize();
+        self.setup_confirm.zeroize();
+        self.unlock_password.zeroize();
+        self.unlock_code.zeroize();
+        self.change_old.zeroize();
+        self.change_new.zeroize();
+        self.change_confirm.zeroize();
+        self.recovery_password.zeroize();
+        self.revoke_password.zeroize();
+        self.revoke_code.zeroize();
+        self.token_input.zeroize();
+        if let Some(mut code) = self.recovery_code.take() {
+            code.zeroize();
+        }
+        if let Some(mut code) = self.new_recovery.take() {
+            code.zeroize();
+        }
     }
 }
 
@@ -4002,6 +4027,99 @@ impl App {
                                     }
                                 }
                             }
+                        }
+                    });
+                ui.add_space(14.0);
+                egui::Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(620.0));
+                        ui.label(
+                            RichText::new("恢复码")
+                                .size(16.0)
+                                .family(FontFamily::Name("semibold".into()))
+                                .color(p.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "重新生成后旧恢复码立即失效；已登记的其他设备不受影响。",
+                            )
+                            .size(11.0)
+                            .color(p.text_muted),
+                        );
+                        ui.add_space(12.0);
+                        field_label(ui, "主密码", p);
+                        text_field(
+                            ui,
+                            &mut self.recovery_password,
+                            "输入主密码",
+                            true,
+                            p,
+                            520.0,
+                        );
+                        ui.add_space(14.0);
+                        if action_button(
+                            ui,
+                            Icon::Refresh,
+                            "重新生成恢复码",
+                            ButtonKind::Secondary,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            let result = match &mut self.vault {
+                                Some(vault) => vault
+                                    .regenerate_recovery(&self.recovery_password),
+                                None => Err(VaultError::Other("保险库未解锁".into())),
+                            };
+                            match result {
+                                Ok(code) => {
+                                    self.recovery_password.zeroize();
+                                    self.new_recovery = Some(code);
+                                    self.set_status("恢复码已重新生成，请立即抄写", true);
+                                    self.maybe_sync(ctx);
+                                }
+                                Err(error) => {
+                                    log::warn!("regenerate recovery failed: {error}");
+                                    self.set_status(format!("生成失败：{error}"), false);
+                                }
+                            }
+                        }
+                        if let Some(code) = self.new_recovery.clone() {
+                            ui.add_space(14.0);
+                            callout(
+                                ui,
+                                Icon::Alert,
+                                "新恢复码只显示这一次，请立即抄写。",
+                                p.warning,
+                                p,
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&code).monospace().size(12.0).color(p.text),
+                                );
+                                if icon_button(ui, Icon::Copy, p, 26.0, false).clicked() {
+                                    self.copy_secret(ctx, code.clone());
+                                }
+                                if action_button(
+                                    ui,
+                                    Icon::Check,
+                                    "我已保存",
+                                    ButtonKind::Secondary,
+                                    p,
+                                )
+                                .clicked()
+                                {
+                                    if let Some(mut code) = self.new_recovery.take() {
+                                        code.zeroize();
+                                    }
+                                }
+                            });
                         }
                     });
                 ui.add_space(14.0);

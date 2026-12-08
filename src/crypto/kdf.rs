@@ -10,7 +10,7 @@ pub struct KdfCost {
 impl Default for KdfCost {
     fn default() -> Self {
         Self {
-            m_kib: 64 * 1024,
+            m_kib: 128 * 1024,
             t: 3,
             p: 1,
         }
