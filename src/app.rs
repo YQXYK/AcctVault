@@ -23,6 +23,7 @@ use crate::markdown;
 use crate::ocr;
 use crate::settings::Settings;
 use crate::theme::{self, Palette, ThemeMode};
+use crate::update;
 use crate::vault::{Entry, UnlockFactor, Vault, VaultError};
 
 enum Mode {
@@ -121,6 +122,7 @@ enum Task {
     SyncPushed(Result<Option<String>, String>),
     Whoami(Result<String, String>),
     Bind(Result<github::BindResult, String>),
+    UpdateChecked(Result<Option<update::Release>, String>),
 }
 
 struct TrayIds {
@@ -167,6 +169,8 @@ pub struct App {
     export_confirm: String,
 
     status: Option<(String, Instant, bool)>,
+    latest_release: Option<update::Release>,
+    update_checking: bool,
     syncing: bool,
     sync_force: bool,
     pending_sync_message: Option<String>,
@@ -207,6 +211,16 @@ impl App {
         let exists = Vault::exists(&vault_path);
         let machine_enrolled = exists && Vault::machine_enrolled(&vault_path);
         let mode = if exists { Mode::Unlock } else { Mode::Setup };
+        let latest_release = settings.latest_release.as_deref().and_then(|tag| {
+            let version = update::Version::parse(tag)?;
+            (version > update::current_version()).then(|| update::Release {
+                version,
+                tag: tag.to_string(),
+                html_url: settings.latest_release_url.clone().unwrap_or_default(),
+                published_at: String::new(),
+                zip_name: None,
+            })
+        });
         log::info!(
             "app init: theme={:?}, vault_exists={exists}, machine_enrolled={machine_enrolled}",
             theme
@@ -287,6 +301,8 @@ impl App {
             new_recovery: None,
             export_confirm: String::new(),
             status: None,
+            latest_release,
+            update_checking: false,
             syncing: false,
             sync_force: false,
             pending_sync_message: None,
@@ -544,6 +560,55 @@ impl App {
                     self.binding = false;
                     self.set_status(format!("GitHub 绑定失败：{error}"), false);
                 }
+                Task::UpdateChecked(Ok(release)) => {
+                    self.update_checking = false;
+                    self.latest_release = release.clone();
+                    self.settings.latest_release = release.as_ref().map(|r| r.tag.clone());
+                    self.settings.latest_release_url =
+                        release.as_ref().map(|r| r.html_url.clone());
+                    let _ = self.settings.save();
+                    let announced = self
+                        .status
+                        .as_ref()
+                        .map(|(message, at, _)| {
+                            message.contains("检查更新") && at.elapsed() < Duration::from_secs(5)
+                        })
+                        .unwrap_or(false);
+                    match &release {
+                        Some(release) => {
+                            log::info!("update available: {}", release.tag);
+                            if announced {
+                                self.set_status(
+                                    format!("发现新版本 {}", release.tag),
+                                    true,
+                                );
+                            }
+                        }
+                        None => {
+                            log::info!("already on the latest release");
+                            if announced {
+                                self.set_status(
+                                    format!("已是最新版本 {}", update::current_version()),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                Task::UpdateChecked(Err(error)) => {
+                    self.update_checking = false;
+                    log::warn!("update check failed: {error}");
+                    if self
+                        .status
+                        .as_ref()
+                        .map(|(message, at, _)| {
+                            message.contains("检查更新") && at.elapsed() < Duration::from_secs(3)
+                        })
+                        .unwrap_or(false)
+                    {
+                        self.set_status(format!("检查更新失败：{error}"), false);
+                    }
+                }
             }
         }
     }
@@ -646,6 +711,33 @@ impl App {
             return;
         }
         self.begin_sync(ctx);
+    }
+
+    fn maybe_check_update(&mut self, ctx: &egui::Context) {
+        if self.update_checking || !self.settings.update_check {
+            return;
+        }
+        if !update_check_due(self.settings.last_update_check, chrono::Utc::now().timestamp()) {
+            return;
+        }
+        self.start_update_check(ctx);
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.settings.last_update_check = chrono::Utc::now().timestamp();
+        let _ = self.settings.save();
+        let proxy = self.settings.proxy.clone();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = update::check(&proxy).map_err(|error| error.to_string());
+            let _ = tx.send(Task::UpdateChecked(result));
+            ctx.request_repaint();
+        });
     }
 
     fn begin_sync(&mut self, ctx: &egui::Context) {
@@ -1068,6 +1160,7 @@ impl eframe::App for App {
         }
         self.poll_events(ctx);
         self.poll_tasks(ctx);
+        self.maybe_check_update(ctx);
         self.tick_clipboard(ctx);
         self.handle_close(ctx);
 
@@ -1933,6 +2026,13 @@ fn auto_lock_due(minutes: u32, idle: Duration) -> bool {
     minutes > 0 && idle >= Duration::from_secs(u64::from(minutes) * 60)
 }
 
+const UPDATE_INTERVAL_SECS: i64 = 24 * 60 * 60;
+
+fn update_check_due(last_check: i64, now: i64) -> bool {
+    // A clock set into the future should not block checks forever.
+    last_check <= 0 || now < last_check || now - last_check >= UPDATE_INTERVAL_SECS
+}
+
 fn strength_meter(ui: &mut egui::Ui, score: u8, label: &str, p: &Palette) {
     ui.horizontal(|ui| {
         for index in 0..4 {
@@ -2765,6 +2865,17 @@ impl App {
                         });
                     });
                 });
+            if let Some(release) = self.latest_release.as_ref() {
+                ui.add_space(8.0);
+                let label = format!("有新版本 {}", release.version);
+                if nav_item(ui, Icon::Refresh, &label, false, p)
+                    .on_hover_text("打开设置查看更新")
+                    .clicked()
+                {
+                    self.settings_tab = SettingsTab::Security;
+                    self.page = MainPage::Settings;
+                }
+            }
         });
     }
 
@@ -3705,6 +3816,87 @@ impl App {
         }
     }
 
+    fn update_settings_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
+        egui::Frame::default()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .corner_radius(egui::CornerRadius::same(14))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width().min(620.0));
+                ui.label(
+                    RichText::new("版本与更新")
+                        .size(16.0)
+                        .family(FontFamily::Name("semibold".into()))
+                        .color(p.text),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "当前版本 {}　最新版本 {}",
+                        update::current_version(),
+                        self.latest_release
+                            .as_ref()
+                            .map(|release| release.version.to_string())
+                                .unwrap_or_else(|| "暂无新版本".into())
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.add_space(10.0);
+                if let Some(release) = self.latest_release.clone() {
+                    callout(
+                        ui,
+                        Icon::Alert,
+                        &format!("发现新版本 {}", release.tag),
+                        p.accent,
+                        p,
+                    );
+                    ui.add_space(8.0);
+                    let url = if release.html_url.is_empty() {
+                        "https://github.com/YQXYK/AcctVault/releases/latest"
+                    } else {
+                        release.html_url.as_str()
+                    };
+                    ui.hyperlink_to(
+                        RichText::new("打开 Releases 页面下载").size(11.5).color(p.link),
+                        url,
+                    );
+                    ui.add_space(4.0);
+                    if let Some(zip) = &release.zip_name {
+                        ui.label(
+                            RichText::new(format!("发布包：{zip}")).size(11.0).color(p.text_faint),
+                        );
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("下载后可用 Get-FileHash 校验 SHA-256。程序不会自动替换自身。")
+                            .size(11.0)
+                            .color(p.text_faint),
+                    );
+                    ui.add_space(10.0);
+                }
+                let mut enabled = self.settings.update_check;
+                if ui.checkbox(&mut enabled, "自动检查更新（每天最多一次）").changed() {
+                    self.settings.update_check = enabled;
+                    let _ = self.settings.save();
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if action_button(ui, Icon::Refresh, "立即检查", ButtonKind::Secondary, p)
+                        .clicked()
+                    {
+                        self.set_status("正在检查更新…", true);
+                        self.start_update_check(ctx);
+                    }
+                    if self.update_checking {
+                        ui.add(egui::Spinner::new());
+                        ui.label(RichText::new("检查中…").size(11.0).color(p.text_muted));
+                    }
+                });
+            });
+    }
+
     fn settings_tab_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &Palette) {
         match self.settings_tab {
             SettingsTab::Github => {
@@ -4139,6 +4331,8 @@ impl App {
                         self.set_status(format!("无法打开日志目录：{error}"), false);
                     }
                 }
+                ui.add_space(18.0);
+                self.update_settings_section(ui, ctx, p);
             }
             #[cfg(any())]
             SettingsTab::Devices => {
@@ -4402,5 +4596,14 @@ mod tests {
         assert!(!auto_lock_due(0, Duration::from_secs(3600)));
         assert!(!auto_lock_due(10, Duration::from_secs(599)));
         assert!(auto_lock_due(10, Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn update_check_interval() {
+        let now = 1_800_000_000;
+        assert!(update_check_due(0, now));
+        assert!(!update_check_due(now - 60, now));
+        assert!(update_check_due(now - 24 * 3600, now));
+        assert!(update_check_due(now + 3600, now));
     }
 }

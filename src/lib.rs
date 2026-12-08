@@ -11,6 +11,7 @@ pub mod ocr;
 pub mod secure_mem;
 pub mod settings;
 pub mod theme;
+pub mod update;
 pub mod vault;
 
 pub use vault::{Entry, MachineInfo, UnlockFactor, Vault, VaultError};

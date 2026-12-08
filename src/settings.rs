@@ -24,6 +24,14 @@ pub struct Settings {
     pub autostart: bool,
     #[serde(default = "default_auto_lock")]
     pub auto_lock_minutes: u32,
+    #[serde(default = "default_true")]
+    pub update_check: bool,
+    #[serde(default)]
+    pub last_update_check: i64,
+    #[serde(default)]
+    pub latest_release: Option<String>,
+    #[serde(default)]
+    pub latest_release_url: Option<String>,
     #[serde(default)]
     pub token_sealed: String,
     #[serde(default)]
@@ -42,6 +50,10 @@ impl Default for Settings {
             auto_sync: true,
             autostart: false,
             auto_lock_minutes: default_auto_lock(),
+            update_check: true,
+            last_update_check: 0,
+            latest_release: None,
+            latest_release_url: None,
             token_sealed: String::new(),
             proxy: "http://127.0.0.1:7890".into(),
             theme: crate::theme::ThemeMode::Light,
@@ -51,6 +63,10 @@ impl Default for Settings {
 
 fn default_auto_lock() -> u32 {
     10
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Settings {
