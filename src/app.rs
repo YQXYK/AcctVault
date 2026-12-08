@@ -10,6 +10,10 @@ use eframe::egui::{
 use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(windows)]
+use arboard::SetExtWindows;
 
 use crate::autostart;
 use crate::extract::Draft;
@@ -70,19 +74,19 @@ impl EditForm {
             note: entry.note.clone(),
             tags: entry.tags.join(", "),
             custom_fields: entry.custom_fields.clone(),
-            ..Default::default()
         }
     }
 
     fn from_draft(draft: &Draft) -> Self {
         Self {
+            id: None,
             platform: draft.platform.clone(),
             url: draft.url.clone(),
             username: draft.username.clone(),
             password: draft.password.clone(),
             note: draft.note.clone(),
+            tags: String::new(),
             custom_fields: Vec::new(),
-            ..Default::default()
         }
     }
 
@@ -93,6 +97,12 @@ impl EditForm {
             .filter(|tag| !tag.is_empty())
             .map(|tag| tag.to_string())
             .collect()
+    }
+}
+
+impl Drop for EditForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
     }
 }
 
@@ -107,7 +117,8 @@ enum Overlay {
 
 enum Task {
    Ocr(Result<(String, Vec<ocr::Line>), String>),
-    Synced(Result<(), String>),
+    SyncFetched(Result<Option<github::RemoteFile>, String>),
+    SyncPushed(Result<Option<String>, String>),
     Whoami(Result<String, String>),
     Bind(Result<github::BindResult, String>),
 }
@@ -148,11 +159,21 @@ pub struct App {
     token_input: String,
     revoke_password: String,
     revoke_code: String,
+    change_old: String,
+    change_new: String,
+    change_confirm: String,
+    export_confirm: String,
 
     status: Option<(String, Instant, bool)>,
     syncing: bool,
+    sync_force: bool,
+    pending_sync_message: Option<String>,
+    pending_base: Option<(u64, Vec<Entry>)>,
     binding: bool,
     gh_installed: bool,
+
+    clipboard_secret: String,
+    clipboard_clear_at: Option<Instant>,
 
     tx: Sender<Task>,
     rx: Receiver<Task>,
@@ -165,6 +186,7 @@ pub struct App {
     capture_flag: Arc<AtomicBool>,
     hwnd: Option<isize>,
     titlebar_check: Instant,
+    last_activity: Instant,
 
     quitting: bool,
 }
@@ -256,10 +278,19 @@ impl App {
             token_input: String::new(),
             revoke_password: String::new(),
             revoke_code: String::new(),
+            change_old: String::new(),
+            change_new: String::new(),
+            change_confirm: String::new(),
+            export_confirm: String::new(),
             status: None,
             syncing: false,
+            sync_force: false,
+            pending_sync_message: None,
+            pending_base: None,
             binding: false,
             gh_installed: github::gh_available(),
+            clipboard_secret: String::new(),
+            clipboard_clear_at: None,
             tx,
             rx,
             tray,
@@ -269,12 +300,93 @@ impl App {
             capture_flag,
             hwnd,
             titlebar_check: Instant::now(),
+            last_activity: Instant::now(),
             quitting: false,
         }
     }
 
     fn set_status(&mut self, message: impl Into<String>, ok: bool) {
         self.status = Some((message.into(), Instant::now(), ok));
+    }
+
+    fn copy_secret(&mut self, ctx: &egui::Context, text: String) {
+        let copied = arboard::Clipboard::new()
+            .and_then(|mut clipboard| {
+                clipboard
+                    .set()
+                    .exclude_from_monitoring()
+                    .text(text.clone())
+            });
+        match copied {
+            Ok(()) => {
+                self.clipboard_secret.zeroize();
+                self.clipboard_secret = text;
+                self.clipboard_clear_at = Some(Instant::now() + Duration::from_secs(30));
+                ctx.request_repaint_after(Duration::from_secs(30));
+                self.set_status("已复制，30 秒后自动清除剪贴板", true);
+            }
+            Err(error) => {
+                log::warn!("clipboard write failed: {error}");
+                self.set_status("复制失败", false);
+            }
+        }
+    }
+
+    fn tick_clipboard(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.clipboard_clear_at else {
+            return;
+        };
+        let now = Instant::now();
+        if now < at {
+            ctx.request_repaint_after(at - now);
+            return;
+        }
+        self.clear_own_clipboard();
+    }
+
+    fn clear_own_clipboard(&mut self) {
+        if self.clipboard_clear_at.is_none() {
+            self.clipboard_secret.zeroize();
+            return;
+        }
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let ours = clipboard
+                .get_text()
+                .map(|text| text == self.clipboard_secret)
+                .unwrap_or(false);
+            if ours {
+                let _ = clipboard.clear();
+            }
+        }
+        self.clipboard_secret.zeroize();
+        self.clipboard_clear_at = None;
+    }
+
+    fn lock(&mut self, ctx: &egui::Context) {
+        if self.vault.take().is_none() {
+            return;
+        }
+        log::info!("vault locked");
+        self.mode = Mode::Unlock;
+        self.overlay = Overlay::None;
+        self.selected = None;
+        self.reveal_password = false;
+        self.search.clear();
+        self.unlock_password.zeroize();
+        self.unlock_code.zeroize();
+        self.unlock_error.clear();
+        self.change_old.zeroize();
+        self.change_new.zeroize();
+        self.change_confirm.zeroize();
+        self.revoke_password.zeroize();
+        self.revoke_code.zeroize();
+        self.token_input.zeroize();
+        self.pending_base = None;
+        self.sync_force = false;
+        self.machine_enrolled = Vault::machine_enrolled(&self.vault_path);
+        self.clear_own_clipboard();
+        self.set_status("已锁定，需要重新解锁", true);
+        ctx.request_repaint();
     }
 
     fn palette(&self) -> Palette {
@@ -305,10 +417,13 @@ impl App {
         }
     }
 
-    fn poll_tasks(&mut self, _ctx: &egui::Context) {
+    fn poll_tasks(&mut self, ctx: &egui::Context) {
         while let Ok(task) = self.rx.try_recv() {
             match task {
                Task::Ocr(Ok((text, lines))) => {
+                   if !matches!(self.mode, Mode::Main) {
+                       continue;
+                   }
                    log::info!(
                        "ocr completed: {} chars, {} lines",
                        text.chars().count(),
@@ -334,22 +449,56 @@ impl App {
                    };
                }
                 Task::Ocr(Err(error)) => {
+                    if !matches!(self.mode, Mode::Main) {
+                        continue;
+                    }
                     log::warn!("ocr failed: {error}");
                     self.overlay = Overlay::None;
                     self.set_status(format!("识别失败：{error}"), false);
                 }
-                Task::Synced(Ok(())) => {
-                    log::info!("sync completed");
-                    self.syncing = false;
-                    self.set_status("已同步到 GitHub 私有仓库", true);
-                }
-                Task::Synced(Err(error)) => {
-                    log::warn!("sync failed: {error}");
+                Task::SyncFetched(Ok(remote)) => self.on_sync_fetched(ctx, remote),
+                Task::SyncFetched(Err(error)) => {
+                    log::warn!("sync fetch failed: {error}");
                     self.syncing = false;
                     self.set_status(format!("同步失败：{error}"), false);
                 }
+                Task::SyncPushed(Ok(sha)) => {
+                    log::info!("sync completed");
+                    let mut base_saved = false;
+                    if let Some(vault) = &self.vault {
+                        let result = if let Some((epoch, entries)) = self.pending_base.take() {
+                            vault.save_sync_base_entries(sha.as_deref(), epoch, &entries)
+                        } else {
+                            vault.save_sync_base(sha.as_deref())
+                        };
+                        base_saved = result.is_ok();
+                    }
+                    self.syncing = false;
+                    let message = self
+                        .pending_sync_message
+                        .take()
+                        .unwrap_or_else(|| "已同步到 GitHub 私有仓库".into());
+                    self.set_status(message, true);
+                    let dirty = base_saved
+                        && sha.is_some()
+                        && self
+                            .vault
+                            .as_ref()
+                            .map(|vault| !vault.sync_clean())
+                            .unwrap_or(false);
+                    if dirty {
+                        self.begin_sync(ctx);
+                    }
+                }
+                Task::SyncPushed(Err(error)) => {
+                    log::warn!("sync push failed: {error}");
+                    self.syncing = false;
+                    self.pending_sync_message = None;
+                    self.pending_base = None;
+                    self.set_status(format!("同步失败：{error}"), false);
+                }
                 Task::Whoami(Ok(user)) => {
-                    log::info!("github connection ok: {user}");
+                    log::info!("github connection ok");
                     self.set_status(format!("GitHub 连接成功，账号 {user}"), true);
                 }
                 Task::Whoami(Err(error)) => {
@@ -488,20 +637,106 @@ impl App {
         if self.syncing || !self.settings.auto_sync {
             return;
         }
+        self.begin_sync(ctx);
+    }
+
+    fn begin_sync(&mut self, ctx: &egui::Context) {
+        if self.syncing {
+            return;
+        }
         let Some(config) = self.settings.sync_config() else {
             return;
         };
-        let Ok(bytes) = std::fs::read(&self.vault_path) else {
-            log::warn!("sync skipped: cannot read vault file");
-            return;
-        };
-        log::info!("sync started");
+        log::info!("sync started (fetching remote)");
         self.syncing = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = github::upload_vault(&config, &bytes).map_err(|e| e.to_string());
-            let _ = tx.send(Task::Synced(result));
+            let result = github::fetch_remote(&config).map_err(|e| e.to_string());
+            let _ = tx.send(Task::SyncFetched(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn on_sync_fetched(&mut self, ctx: &egui::Context, remote: Option<github::RemoteFile>) {
+        let Some(config) = self.settings.sync_config() else {
+            self.syncing = false;
+            return;
+        };
+        if self.vault.is_none() {
+            self.syncing = false;
+            return;
+        }
+
+        let force = std::mem::take(&mut self.sync_force);
+        let mut message = "已同步到 GitHub 私有仓库".to_string();
+
+        if !force {
+            if let Some(remote) = &remote {
+                let base_sha = self
+                    .vault
+                    .as_ref()
+                    .and_then(|vault| vault.sync_base_sha());
+                let already_synced = base_sha.as_deref() == Some(remote.sha.as_str());
+                let clean = self
+                    .vault
+                    .as_ref()
+                    .map(|vault| vault.sync_clean())
+                    .unwrap_or(false);
+                if already_synced && clean {
+                    self.syncing = false;
+                    self.set_status("已是最新，无需同步", true);
+                    return;
+                }
+                if !already_synced {
+                    let result = self
+                        .vault
+                        .as_mut()
+                        .expect("vault checked above")
+                        .merge_remote(&remote.content, Some(&remote.sha));
+                    match result {
+                        Ok(report) => {
+                            if report.changed() {
+                                message = format!(
+                                    "已合并远端改动：新增 {}、更新 {}、删除 {}、冲突 {}",
+                                    report.added, report.updated, report.deleted, report.conflicts
+                                );
+                                if report.conflicts > 0 {
+                                    message.push_str("（冲突条目已保留副本）");
+                                }
+                            }
+                            if report.adopted_remote_keys {
+                                message.push_str("；已采用远端的密码/恢复码设置");
+                            }
+                        }
+                        Err(error) => {
+                            log::warn!("sync merge rejected: {error}");
+                            self.syncing = false;
+                            self.set_status(format!("同步已跳过：{error}"), false);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let Ok(bytes) = std::fs::read(&self.vault_path) else {
+            log::warn!("sync skipped: cannot read vault file");
+            self.syncing = false;
+            self.set_status("同步失败：无法读取本地保险库", false);
+            return;
+        };
+        let expected = remote.map(|remote| remote.sha);
+        if let Some(vault) = &self.vault {
+            self.pending_base = Some((vault.epoch(), vault.entries().to_vec()));
+        }
+        self.pending_sync_message = Some(message);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result =
+                github::push_vault(&config, &bytes, expected.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(Task::SyncPushed(result));
             ctx.request_repaint();
         });
     }
@@ -700,27 +935,30 @@ impl App {
 
     fn sync_now(&mut self, ctx: &egui::Context) {
         log::info!("manual sync requested");
-        if self.token_input.trim().is_empty() {
-            if let Some(token) = self.settings.token() {
-                let _ = token;
+        if !self.token_input.trim().is_empty() {
+            if let Err(error) = self.settings.set_token(self.token_input.trim()) {
+                self.set_status(format!("令牌保存失败：{error}"), false);
+                return;
             }
-        } else if let Err(error) = self.settings.set_token(self.token_input.trim()) {
-            self.set_status(format!("令牌保存失败：{error}"), false);
-            return;
+            self.token_input.clear();
         }
         let _ = self.settings.save();
-        self.syncing = false;
-        self.maybe_sync(ctx);
-        if !self.syncing {
+        if self.settings.sync_config().is_none() {
             self.set_status("请先填写 GitHub 令牌和用户名", false);
+            return;
         }
+        if self.syncing {
+            self.set_status("同步正在进行中", false);
+            return;
+        }
+        self.begin_sync(ctx);
     }
 
     fn export_markdown(&mut self) {
         let Some(vault) = &self.vault else {
             return;
         };
-        let content = markdown::render_all(vault.entries());
+        let content = Zeroizing::new(markdown::render_all(vault.entries()));
         let Some(path) = rfd::FileDialog::new()
             .set_file_name("accounts.md")
             .add_filter("Markdown", &["md"])
@@ -728,7 +966,7 @@ impl App {
         else {
             return;
         };
-        match std::fs::write(&path, content) {
+        match std::fs::write(&path, content.as_bytes()) {
             Ok(()) => {
                 log::info!("markdown exported");
                 self.set_status(format!("已导出到 {}", path.display()), true)
@@ -736,6 +974,26 @@ impl App {
             Err(error) => {
                 log::warn!("markdown export failed: {error}");
                 self.set_status(format!("导出失败：{error}"), false)
+            }
+        }
+    }
+
+    fn export_backup(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("vault-backup.av")
+            .add_filter("AcctVault", &["av"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::copy(&self.vault_path, &path) {
+            Ok(_) => {
+                log::info!("encrypted backup exported");
+                self.set_status(format!("已导出加密备份到 {}", path.display()), true);
+            }
+            Err(error) => {
+                log::warn!("backup export failed: {error}");
+                self.set_status(format!("导出失败：{error}"), false);
             }
         }
     }
@@ -758,6 +1016,12 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.clear_own_clipboard();
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.applied_theme != Some(self.theme) {
@@ -769,8 +1033,17 @@ impl eframe::App for App {
             set_titlebar_dark(self.hwnd, self.theme.is_dark());
             self.titlebar_check = Instant::now();
         }
+        if ctx.input(|input| !input.events.is_empty()) {
+            self.last_activity = Instant::now();
+        }
+        if matches!(self.mode, Mode::Main)
+            && auto_lock_due(self.settings.auto_lock_minutes, self.last_activity.elapsed())
+        {
+            self.lock(ctx);
+        }
         self.poll_events(ctx);
         self.poll_tasks(ctx);
+        self.tick_clipboard(ctx);
         self.handle_close(ctx);
 
         if self.vault.is_some()
@@ -1631,6 +1904,10 @@ fn password_strength(password: &str) -> (u8, &'static str) {
     (score, label)
 }
 
+fn auto_lock_due(minutes: u32, idle: Duration) -> bool {
+    minutes > 0 && idle >= Duration::from_secs(u64::from(minutes) * 60)
+}
+
 fn strength_meter(ui: &mut egui::Ui, score: u8, label: &str, p: &Palette) {
     ui.horizontal(|ui| {
         for index in 0..4 {
@@ -2419,6 +2696,10 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             ui.add_space(4.0);
+            if nav_item(ui, Icon::Lock, "锁定", false, p).clicked() {
+                self.lock(ctx);
+            }
+            ui.add_space(4.0);
             if theme_toggle(ui, self.theme, p) {
                 self.toggle_theme(ctx);
             }
@@ -2620,7 +2901,8 @@ impl App {
                         Ok(()) => {
                             log::info!("machine revocation completed");
                             self.set_status("已撤销其他设备并轮换密钥", true);
-                            self.maybe_sync(ctx);
+                            self.sync_force = true;
+                            self.begin_sync(ctx);
                         }
                         Err(error) => {
                             log::warn!("machine revocation failed: {error}");
@@ -2649,10 +2931,17 @@ impl App {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Icon::Shield, p, 36.0, false)
+                    .on_hover_text("导出加密备份")
+                    .clicked()
+                {
+                    self.export_backup();
+                }
                 if icon_button(ui, Icon::External, p, 36.0, false)
                     .on_hover_text("导出 Markdown")
                     .clicked()
                 {
+                    self.export_confirm.clear();
                     self.overlay = Overlay::ExportWarn;
                 }
                 if action_button(ui, Icon::Plus, "新增", ButtonKind::Secondary, p).clicked() {
@@ -2929,8 +3218,7 @@ impl App {
                     field_label(ui, "密码", p);
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, Icon::Copy, p, 28.0, false).clicked() {
-                            ctx.copy_text(entry.password.clone());
-                            self.set_status("密码已复制", true);
+                            self.copy_secret(ctx, entry.password.clone());
                         }
                         if icon_button(
                             ui,
@@ -3180,17 +3468,31 @@ impl App {
                             p.danger,
                             &p,
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("输入 EXPORT 以确认")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        text_field(ui, &mut self.export_confirm, "EXPORT", false, &p, 380.0);
+                        ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             if action_button(ui, Icon::External, "继续导出", ButtonKind::Danger, &p)
                                 .clicked()
                             {
-                                self.export_markdown();
-                                keep = false;
+                                if self.export_confirm.trim() == "EXPORT" {
+                                    self.export_confirm.zeroize();
+                                    self.export_markdown();
+                                    keep = false;
+                                } else {
+                                    self.set_status("请输入 EXPORT 确认导出", false);
+                                }
                             }
                             if action_button(ui, Icon::X, "取消", ButtonKind::Secondary, &p)
                                 .clicked()
                             {
+                                self.export_confirm.zeroize();
                                 keep = false;
                             }
                         });
@@ -3237,6 +3539,16 @@ impl App {
                     .size(12.0)
                     .color(p.text_muted),
                 );
+                if is_confirm {
+                    ui.add_space(10.0);
+                    callout(
+                        ui,
+                        Icon::Alert,
+                        "识别原文可能包含截图中的其他敏感内容，请只保留需要的字段。",
+                        p.warning,
+                        p,
+                    );
+                }
                 ui.add_space(16.0);
                 edit_form(ui, &mut form, p);
                 if let Some(raw) = &raw {
@@ -3558,6 +3870,18 @@ impl App {
                         self.set_status(format!("自启动设置失败：{error}"), false);
                     }
                 }
+                ui.add_space(10.0);
+                let mut auto_lock = self.settings.auto_lock_minutes;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut auto_lock, 0..=120)
+                            .text("无操作自动锁定（分钟，0 为关闭）"),
+                    )
+                    .changed()
+                {
+                    self.settings.auto_lock_minutes = auto_lock;
+                    let _ = self.settings.save();
+                }
                 ui.add_space(12.0);
                 callout(
                     ui,
@@ -3599,6 +3923,87 @@ impl App {
                     p.warning,
                     p,
                 );
+                ui.add_space(14.0);
+                egui::Frame::default()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(620.0));
+                        ui.label(
+                            RichText::new("修改主密码")
+                                .size(16.0)
+                                .family(FontFamily::Name("semibold".into()))
+                                .color(p.text),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("只重新包裹密码份额，条目数据不会重写。")
+                                .size(11.0)
+                                .color(p.text_muted),
+                        );
+                        ui.add_space(12.0);
+                        field_label(ui, "当前主密码", p);
+                        text_field(
+                            ui,
+                            &mut self.change_old,
+                            "输入当前主密码",
+                            true,
+                            p,
+                            520.0,
+                        );
+                        ui.add_space(10.0);
+                        field_label(ui, "新主密码", p);
+                        text_field(
+                            ui,
+                            &mut self.change_new,
+                            "至少 8 个字符",
+                            true,
+                            p,
+                            520.0,
+                        );
+                        ui.add_space(10.0);
+                        field_label(ui, "确认新主密码", p);
+                        text_field(
+                            ui,
+                            &mut self.change_confirm,
+                            "再次输入新主密码",
+                            true,
+                            p,
+                            520.0,
+                        );
+                        ui.add_space(14.0);
+                        if action_button(ui, Icon::Lock, "修改主密码", ButtonKind::Primary, p)
+                            .clicked()
+                        {
+                            if self.change_new != self.change_confirm {
+                                self.set_status("两次输入的新密码不一致", false);
+                            } else {
+                                let result = match &mut self.vault {
+                                    Some(vault) => vault.change_password(
+                                        &self.change_old,
+                                        &self.change_new,
+                                    ),
+                                    None => Err(VaultError::Other("保险库未解锁".into())),
+                                };
+                                match result {
+                                    Ok(()) => {
+                                        log::info!("master password changed");
+                                        self.change_old.zeroize();
+                                        self.change_new.zeroize();
+                                        self.change_confirm.zeroize();
+                                        self.set_status("主密码已修改", true);
+                                        self.maybe_sync(ctx);
+                                    }
+                                    Err(error) => {
+                                        log::warn!("change password failed: {error}");
+                                        self.set_status(format!("修改失败：{error}"), false);
+                                    }
+                                }
+                            }
+                        }
+                    });
                 ui.add_space(14.0);
                 field_label(ui, "运行日志", p);
                 ui.add_space(4.0);
@@ -3867,5 +4272,17 @@ fn edit_form(ui: &mut egui::Ui, form: &mut EditForm, p: &Palette) {
     }
     if let Some(i) = remove_idx {
         form.custom_fields.remove(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_lock_threshold() {
+        assert!(!auto_lock_due(0, Duration::from_secs(3600)));
+        assert!(!auto_lock_due(10, Duration::from_secs(599)));
+        assert!(auto_lock_due(10, Duration::from_secs(600)));
     }
 }

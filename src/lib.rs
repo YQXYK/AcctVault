@@ -8,6 +8,7 @@ pub mod logging;
 pub mod machine;
 pub mod markdown;
 pub mod ocr;
+pub mod secure_mem;
 pub mod settings;
 pub mod theme;
 pub mod vault;

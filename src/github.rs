@@ -413,33 +413,24 @@ pub fn validate_config(config: &SyncConfig) -> Result<(), GithubError> {
     Ok(())
 }
 
-pub fn upload_vault(config: &SyncConfig, vault_bytes: &[u8]) -> Result<(), GithubError> {
+pub fn push_vault(
+    config: &SyncConfig,
+    vault_bytes: &[u8],
+    expected_sha: Option<&str>,
+) -> Result<Option<String>, GithubError> {
     validate_config(config)?;
     ensure_private_repo(config)?;
-    let remote = fetch_remote(config)?;
-    let sha = remote.as_ref().map(|r| r.sha.clone());
-    match push_remote(
-        config,
-        vault_bytes,
-        "Update encrypted vault",
-        sha.as_deref(),
-    ) {
-        Ok(_) => Ok(()),
+    match push_remote(config, vault_bytes, "Update encrypted vault", expected_sha) {
+        Ok(sha) => Ok(sha),
         Err(GithubError::Api(message)) if message.contains("422") => {
             let branch = repo_default_branch(config)?;
             if branch == config.branch {
                 return Err(GithubError::Api(message));
             }
-            let mut fallback = config.clone();
-            fallback.branch = branch;
-            let remote = fetch_remote(&fallback)?;
-            push_remote(
-                &fallback,
-                vault_bytes,
-                "Update encrypted vault",
-                remote.as_ref().map(|r| r.sha.as_str()),
-            )?;
-            Ok(())
+            Err(GithubError::Api(format!(
+                "分支 {} 不存在，仓库默认分支是 {}，请在设置里修改后重试",
+                config.branch, branch
+            )))
         }
         Err(error) => Err(error),
     }

@@ -22,6 +22,8 @@ pub struct Settings {
     pub auto_sync: bool,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default = "default_auto_lock")]
+    pub auto_lock_minutes: u32,
     #[serde(default)]
     pub token_sealed: String,
     #[serde(default)]
@@ -39,11 +41,16 @@ impl Default for Settings {
             github_branch: "main".into(),
             auto_sync: true,
             autostart: false,
+            auto_lock_minutes: default_auto_lock(),
             token_sealed: String::new(),
             proxy: "http://127.0.0.1:7890".into(),
             theme: crate::theme::ThemeMode::Light,
         }
     }
+}
+
+fn default_auto_lock() -> u32 {
+    10
 }
 
 impl Settings {

@@ -1,12 +1,19 @@
 use crate::ocr::Line;
+use zeroize::Zeroize;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Draft {
     pub platform: String,
     pub url: String,
     pub username: String,
     pub password: String,
     pub note: String,
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
